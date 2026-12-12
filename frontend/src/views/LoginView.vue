@@ -40,7 +40,7 @@ function goToAuth() {
   redirectToAuthLogin()
 }
 onMounted(() => {
-  if (loggedOut || expired) return
+  if (loggedOut) return
   timer = setInterval(() => {
     countdown.value--
     if (countdown.value <= 0) goToAuth()

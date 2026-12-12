@@ -4,6 +4,8 @@ from typing import Optional
 import httpx
 from fastapi import Depends, HTTPException, Request
 from jose import JWTError
+from jose.exceptions import ExpiredSignatureError
+from redis.exceptions import RedisError
 from sqlalchemy.orm import Session
 
 from database import get_db
@@ -16,7 +18,20 @@ AUTH_CLIENT_ID = os.getenv("AUTH_CLIENT_ID", "navigation")
 AUTH_CLIENT_SECRET = os.getenv("AUTH_CLIENT_SECRET", "")
 
 
-def _refresh_session(session_id: str, session_data: dict) -> dict:
+def _refresh_session(session_id: str, previous: dict) -> dict:
+    try:
+        with session_store.refresh_lock(session_id):
+            session = session_store.get(session_id)
+            if not session:
+                raise HTTPException(401, "Session expired")
+            if session["access_token"] != previous["access_token"]:
+                return session
+            return _rotate_session(session_id, session)
+    except RedisError as exc:
+        raise HTTPException(503, "Session service unavailable") from exc
+
+
+def _rotate_session(session_id: str, session_data: dict) -> dict:
     if not session_data.get("refresh_token"):
         session_store.delete(session_id)
         raise HTTPException(status_code=401, detail="Session expired")
@@ -33,13 +48,15 @@ def _refresh_session(session_id: str, session_data: dict) -> dict:
         )
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=503, detail="Authentication service unavailable") from exc
+    if response.status_code >= 500:
+        raise HTTPException(503, "Authentication service unavailable")
     if response.status_code != 200:
         session_store.delete(session_id)
         raise HTTPException(status_code=401, detail="Session expired")
     tokens = response.json()
     session_data["access_token"] = tokens["access_token"]
     session_data["refresh_token"] = tokens.get("refresh_token", session_data["refresh_token"])
-    session_store.save(session_id, session_data)
+    session_store.update_existing(session_id, session_data)
     return session_data
 
 
@@ -53,13 +70,17 @@ def load_userinfo(request: Request) -> tuple[str, dict, dict]:
 
     try:
         payload = decode_auth_token(session_data["access_token"])
-    except (JWTError, KeyError):
+    except ExpiredSignatureError:
         session_data = _refresh_session(session_id, session_data)
         try:
             payload = decode_auth_token(session_data["access_token"])
         except (JWTError, KeyError) as exc:
             session_store.delete(session_id)
             raise HTTPException(status_code=401, detail="Invalid authentication token") from exc
+
+    except (JWTError, KeyError) as exc:
+        session_store.delete(session_id)
+        raise HTTPException(401, "Invalid authentication token") from exc
 
     def fetch_userinfo() -> httpx.Response:
         try:
@@ -73,9 +94,13 @@ def load_userinfo(request: Request) -> tuple[str, dict, dict]:
 
     userinfo_response = fetch_userinfo()
     if userinfo_response.status_code == 401:
-        session_data = _refresh_session(session_id, session_data)
-        payload = decode_auth_token(session_data["access_token"])
-        userinfo_response = fetch_userinfo()
+        # The access JWT can expire between local verification and live userinfo.
+        try:
+            decode_auth_token(session_data["access_token"])
+        except ExpiredSignatureError:
+            session_data = _refresh_session(session_id, session_data)
+            payload = decode_auth_token(session_data["access_token"])
+            userinfo_response = fetch_userinfo()
     if userinfo_response.status_code != 200:
         if userinfo_response.status_code < 500:
             session_store.delete(session_id)
